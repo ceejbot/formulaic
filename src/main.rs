@@ -10,9 +10,11 @@ use clap::builder::Styles;
 use clap::builder::styling::AnsiColor;
 use formulaic::{
     Asset, FormulaContext, GenericManifest, create_base_context, create_base_context_from_generic, extract_platforms,
-    find_digest, get_binaries_from_manifest, matches_target, parse_owner_repo, render_to_string,
+    get_binaries_from_manifest, local_digest, matches_target, parse_owner_repo, render_to_string,
 };
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use roctogen::endpoints::repos;
+use roctogen::models::ReleaseAsset;
 use roctokit::adapters::client;
 use roctokit::auth::Auth;
 
@@ -33,6 +35,9 @@ struct Args {
     /// If you have no repo-reading API permissions, we'll use only local data
     #[arg(long = "local", short = 'l')]
     local: bool,
+    /// Exact release tag to use (default: v<manifest version>)
+    #[arg(long, value_name = "TAG", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    tag: Option<String>,
     /// Generate formula for specific binary only
     #[arg(long = "bin")]
     bin: Option<String>,
@@ -102,32 +107,45 @@ fn resolve_manifest(explicit: Option<&str>) -> anyhow::Result<ResolvedManifest> 
     })
 }
 
-fn fetch_github_assets(
-    context: &mut FormulaContext,
-    owner: &str,
-    repo: &str,
-    github: &roctokit::adapters::ureq::Client,
-) -> anyhow::Result<()> {
-    let repo_api = repos::new(github);
-    let latest_release = repo_api
-        .get_latest_release(owner, repo)
-        .map_err(|e| anyhow::anyhow!("Unable to get latest release for {}/{}: {:?}", owner, repo, e))?;
+/// A nonstandard tag is an explicit mapping; never silently choose "latest".
+fn release_tag(version: &str, requested: Option<String>) -> anyhow::Result<String> {
+    let Some(tag) = requested else {
+        return Ok(format!("v{version}"));
+    };
+    let tag_version = tag.strip_prefix('v').unwrap_or(&tag);
+    if cargo_toml::SemVer::parse(tag_version).is_ok() && tag_version != version && tag != version {
+        anyhow::bail!("Release tag {tag} does not match manifest version {version}");
+    }
+    Ok(tag)
+}
 
-    if let Some(ref assets) = latest_release.assets {
-        for asset in assets {
-            if let Some(ref asset_name) = asset.name {
-                let expected_prefix = format!("{}-", context.executable);
-                if asset_name.starts_with(&expected_prefix) {
-                    let after_prefix = &asset_name[expected_prefix.len()..];
+// Encode a single URL path segment. In particular, '/' inside a tag is not a path separator.
+fn path_segment(value: &str) -> String {
+    const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+    utf8_percent_encode(value, RESERVED).to_string()
+}
 
-                    if matches_target(after_prefix) {
-                        match Asset::assets_from_release_asset(asset) {
-                            Ok(mapped) => context.assets.extend(mapped),
-                            Err(e) => eprintln!("Skipping asset {asset_name}: {e:#}"),
-                        }
-                    }
-                }
-            }
+fn release_assets(owner: &str, repo: &str, tag: &str) -> anyhow::Result<Vec<ReleaseAsset>> {
+    let token = std::env::var("GITHUB_ACCESS_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .context("GitHub token required in GITHUB_ACCESS_TOKEN or GITHUB_TOKEN")?;
+    let github = client(&Auth::Token(token))?;
+    let release = repos::new(&github)
+        .get_release_by_tag(owner, repo, &path_segment(tag))
+        .map_err(|e| anyhow::anyhow!("Unable to get release {tag} for {owner}/{repo}: {e:?}"))?;
+    Ok(release.assets.unwrap_or_default())
+}
+
+fn collect_github_assets(context: &mut FormulaContext, assets: &[ReleaseAsset]) -> anyhow::Result<()> {
+    let prefix = format!("{}-", context.executable);
+    for asset in assets {
+        if let Some(name) = &asset.name
+            && name.ends_with(".tar.gz")
+            && name.strip_prefix(&prefix).is_some_and(matches_target)
+        {
+            context
+                .assets
+                .extend(Asset::assets_from_release_asset(asset).with_context(|| format!("Invalid asset {name}"))?);
         }
     }
 
@@ -142,7 +160,7 @@ fn fetch_local_assets(
     context: &mut FormulaContext,
     owner: &str,
     repo: &str,
-    version: &str,
+    tag: &str,
     manifest_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     let dist_dir = manifest_dir.join("dist");
@@ -157,7 +175,7 @@ fn fetch_local_assets(
         let entry = entry?;
         let fullpath = entry.path();
 
-        if fullpath.is_file() && fullpath.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gz")) {
+        if fullpath.is_file() {
             let Some(basename) = fullpath.file_name() else {
                 continue;
             };
@@ -168,25 +186,21 @@ fn fetch_local_assets(
             if basename_str.starts_with(&expected_prefix) {
                 let after_prefix = &basename_str[expected_prefix.len()..];
 
-                if matches_target(after_prefix) {
-                    let platforms = extract_platforms(&basename_str);
-                    if !platforms.is_empty() {
-                        let url =
-                            format!("https://github.com/{owner}/{repo}/releases/download/v{version}/{basename_str}");
-                        let path_str = fullpath.to_string_lossy();
-                        match find_digest(&path_str, &url) {
-                            Ok(digest) => {
-                                for (os, cpu) in platforms {
-                                    context.assets.push(Asset {
-                                        cpu: cpu.to_string(),
-                                        os: os.to_string(),
-                                        digest: digest.clone(),
-                                        url: url.clone(),
-                                    });
-                                }
-                            }
-                            Err(e) => eprintln!("Skipping {basename_str}: cannot compute digest: {e:#}"),
-                        }
+                if after_prefix.ends_with(".tar.gz") && matches_target(after_prefix) {
+                    let url = format!(
+                        "https://github.com/{owner}/{repo}/releases/download/{}/{}",
+                        path_segment(tag),
+                        path_segment(&basename_str)
+                    );
+                    let digest = local_digest(&fullpath)
+                        .with_context(|| format!("Cannot compute digest for {}", fullpath.display()))?;
+                    for (os, cpu) in extract_platforms(after_prefix) {
+                        context.assets.push(Asset {
+                            cpu: cpu.to_string(),
+                            os: os.to_string(),
+                            digest: digest.clone(),
+                            url: url.clone(),
+                        });
                     }
                 }
             }
@@ -253,107 +267,69 @@ fn main() -> anyhow::Result<()> {
     };
     let custom_template = custom_template_content.as_deref();
 
-    // Get GitHub token only if we're not in local mode
-    let github_client = if !args.local {
-        let token = std::env::var("GITHUB_ACCESS_TOKEN")
-            .or_else(|_| std::env::var("GITHUB_TOKEN"))
-            .context("GitHub token required in GITHUB_ACCESS_TOKEN or GITHUB_TOKEN")?;
-
-        let auth = Auth::Token(token);
-        Some(client(&auth)?)
-    } else {
-        None
-    };
-
     let resolved = resolve_manifest(args.manifest.as_deref())?;
-
-    match resolved {
+    let ((owner, repo), version, manifest_path, use_gh, contexts) = match resolved {
         ResolvedManifest::Generic { manifest } => {
-            let (owner, repo) = manifest.owner_repo()?;
-            let mut context = create_base_context_from_generic(&manifest);
-
-            if args.local {
-                // For generic manifests, use cwd as the manifest directory
-                let manifest_dir = if let Some(ref path) = args.manifest {
-                    let p = PathBuf::from(path);
-                    p.parent()
-                        .map(|d| d.to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("."))
-                } else {
-                    PathBuf::from(".")
-                };
-                fetch_local_assets(&mut context, &owner, &repo, &manifest.version, &manifest_dir)?;
-            } else if let Some(ref github) = github_client {
-                fetch_github_assets(&mut context, &owner, &repo, github)?;
-            } else {
-                anyhow::bail!("GitHub client not available");
-            }
-
-            let use_gh = args.use_gh_strategy || manifest.use_gh_strategy.unwrap_or(false);
-            let formula_path = render_formula(
-                use_gh,
-                custom_template,
-                &context,
-                args.output_dir.as_ref(),
-                args.dry_run,
-            )?;
-
-            if !args.dry_run {
-                println!("{formula_path}");
-            }
+            let context = create_base_context_from_generic(&manifest);
+            (
+                manifest.owner_repo()?,
+                manifest.version,
+                PathBuf::from(args.manifest.as_deref().unwrap_or("formulaic.toml")),
+                args.use_gh_strategy || manifest.use_gh_strategy.unwrap_or(false),
+                vec![context],
+            )
         }
         ResolvedManifest::Cargo { path, manifest } => {
             let binaries = get_binaries_from_manifest(&manifest, args.bin.as_deref())?;
-
-            let process_all = args.all || (binaries.len() > 1 && args.bin.is_none());
-            let binaries_to_process = if process_all { &binaries[..] } else { &binaries[..1] };
 
             let Some(ref package) = manifest.package else {
                 anyhow::bail!("The Rust project must have at least one package in it.");
             };
 
             let repository = package.repository().context("Package must have a repository field")?;
-            let (owner, repo) = parse_owner_repo(repository)?;
+            let contexts = binaries
+                .iter()
+                .map(|binary| create_base_context(&manifest, binary))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            (
+                parse_owner_repo(repository)?,
+                package.version().to_string(),
+                PathBuf::from(path),
+                args.use_gh_strategy,
+                contexts,
+            )
+        }
+    };
 
-            let mut generated_files = Vec::new();
-
-            for binary in binaries_to_process {
-                let mut context = create_base_context(&manifest, binary)?;
-
-                let version = context.version.clone();
-                if args.local {
-                    let manifest_dir = PathBuf::from(&path);
-                    let manifest_dir = manifest_dir
-                        .parent()
-                        .map(|d| d.to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    fetch_local_assets(&mut context, &owner, &repo, &version, &manifest_dir)?;
-                } else if let Some(ref github) = github_client {
-                    fetch_github_assets(&mut context, &owner, &repo, github)?;
-                } else {
-                    anyhow::bail!("GitHub client not available");
-                }
-
-                let formula_path = render_formula(
-                    args.use_gh_strategy,
-                    custom_template,
-                    &context,
-                    args.output_dir.as_ref(),
-                    args.dry_run,
-                )?;
-
-                generated_files.push(formula_path);
-            }
-
-            if !args.dry_run {
-                if generated_files.len() == 1 {
-                    println!("{}", generated_files[0]);
-                } else {
-                    println!("Generated {} formula files:", generated_files.len());
-                    for file in &generated_files {
-                        println!("  {file}");
-                    }
-                }
+    let tag = release_tag(&version, args.tag)?;
+    let assets = if args.local {
+        None
+    } else {
+        Some(release_assets(&owner, &repo, &tag)?)
+    };
+    let mut generated_files = Vec::new();
+    for mut context in contexts {
+        if let Some(assets) = &assets {
+            collect_github_assets(&mut context, assets)?;
+        } else {
+            let dir = manifest_path.parent().unwrap_or(std::path::Path::new("."));
+            fetch_local_assets(&mut context, &owner, &repo, &tag, dir)?;
+        }
+        generated_files.push(render_formula(
+            use_gh,
+            custom_template,
+            &context,
+            args.output_dir.as_ref(),
+            args.dry_run,
+        )?);
+    }
+    if !args.dry_run {
+        if let [file] = &generated_files[..] {
+            println!("{file}");
+        } else {
+            println!("Generated {} formula files:", generated_files.len());
+            for file in generated_files {
+                println!("  {file}");
             }
         }
     }

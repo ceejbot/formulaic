@@ -78,13 +78,38 @@ pub struct Asset {
     pub url: String,
 }
 
+/// Source path inside the tarball and installed binary name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallEntry {
+    pub path: String,
+    pub name: String,
+}
+
+impl InstallEntry {
+    pub fn new(path: &str, name: &str) -> Self {
+        Self {
+            path: path.into(),
+            name: name.into(),
+        }
+    }
+
+    fn ruby_argument(&self) -> String {
+        let path = ruby_string(&self.path);
+        if self.path == self.name {
+            path
+        } else {
+            format!("{path} => {}", ruby_string(&self.name))
+        }
+    }
+}
+
 /// Everything the formula template needs to render a single formula.
 #[derive(Debug, Clone)]
 pub struct FormulaContext {
     pub package: String,
     pub description: String,
     pub executable: String,
-    pub executables: Vec<String>,
+    pub executables: Vec<InstallEntry>,
     pub homepage: String,
     pub version: String,
     pub license: String,
@@ -192,7 +217,7 @@ pub fn create_base_context(manifest: &Manifest, binary: &BinaryInfo) -> anyhow::
         package: binary.name.to_upper_camel_case(),
         description,
         executable: binary.name.clone(),
-        executables: vec![format!("\"{}\"", binary.name)],
+        executables: vec![InstallEntry::new(&binary.name, &binary.name)],
         homepage,
         version: package.version().to_string(),
         license,
@@ -208,17 +233,8 @@ pub fn create_base_context_from_generic(manifest: &GenericManifest) -> FormulaCo
     use heck::ToUpperCamelCase;
 
     let executables = match &manifest.bins {
-        Some(bins) => bins
-            .iter()
-            .map(|(name, path)| {
-                if name == path {
-                    format!("\"{name}\"")
-                } else {
-                    format!("\"{path}\" => \"{name}\"")
-                }
-            })
-            .collect(),
-        None => vec![format!("\"{}\"", manifest.name)],
+        Some(bins) => bins.iter().map(|(name, path)| InstallEntry::new(path, name)).collect(),
+        None => vec![InstallEntry::new(&manifest.name, &manifest.name)],
     };
 
     FormulaContext {
@@ -260,7 +276,9 @@ fn extract_asset_info(v: &roctogen::models::ReleaseAsset) -> anyhow::Result<RawA
     let digest = v
         .digest
         .as_deref()
-        .and_then(|d| d.split_once(':').map(|(_, hash)| hash.to_owned()));
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
 
     let digest = match digest {
         Some(d) => d,
@@ -332,34 +350,65 @@ fn parse_sha256(contents: &str) -> Option<String> {
         .map(|token| token.to_ascii_lowercase())
 }
 
-/// Resolve the SHA-256 digest for an asset, trying in order: a local
-/// `<filename>.sha256` sidecar, a local copy of the tarball, and finally
-/// downloading the asset and hashing it.
-pub fn find_digest(filename: &str, url: &str) -> anyhow::Result<String> {
-    // Prefer a local shasum sidecar file if one is present and parseable.
-    let digestpath = format!("{filename}.sha256");
-    if let Ok(true) = std::fs::exists(&digestpath)
-        && let Ok(contents) = std::fs::read_to_string(&digestpath)
-        && let Some(hash) = parse_sha256(&contents)
-    {
-        return Ok(hash);
-    }
-
-    // try a local tarball
-    if let Ok(mut fp) = std::fs::File::open(filename) {
-        let mut buffer: Vec<u8> = Vec::new();
-        if fp.read_to_end(&mut buffer).is_ok() {
-            let digest = Sha256::digest(&buffer);
-            return Ok(hex::encode(digest));
+fn hash_reader(mut reader: impl Read) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hex::encode(hash.finalize())),
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
+}
 
-    // well, we have to do this the hard way. Here we start
-    // returning our errors, because this is our last try.
+/// Prefer a parseable sidecar, otherwise hash the file. Never accesses the network.
+pub fn local_digest(path: &Path) -> std::io::Result<String> {
+    let mut sidecar = path.as_os_str().to_owned();
+    sidecar.push(".sha256");
+    match std::fs::read_to_string(sidecar) {
+        Ok(contents) => {
+            if let Some(hash) = parse_sha256(&contents) {
+                return Ok(hash);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    hash_reader(std::fs::File::open(path)?)
+}
+
+/// Resolve a release digest, downloading only if there is no local copy.
+pub fn find_digest(filename: &str, url: &str) -> anyhow::Result<String> {
+    match local_digest(Path::new(filename)) {
+        Ok(hash) => return Ok(hash),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
     let mut response = ureq::get(url).call()?;
-    let payload: Vec<u8> = response.body_mut().read_to_vec()?;
-    let digest = Sha256::digest(&payload);
-    Ok(hex::encode(digest))
+    Ok(hash_reader(response.body_mut().as_reader())?)
+}
+
+/// Emit one Ruby double-quoted string literal, never Ruby interpolation or syntax.
+fn ruby_string(value: &str) -> String {
+    use std::fmt::Write;
+    let mut literal = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' | '\\' | '#' => {
+                literal.push('\\');
+                literal.push(ch);
+            }
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            c if c.is_control() => write!(literal, "\\u{{{:x}}}", c as u32).expect("writing to String cannot fail"),
+            c => literal.push(c),
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 /// Render a Homebrew formula from `context`.
@@ -374,10 +423,34 @@ pub fn render_to_string(
     custom_template: Option<&str>,
     context: &FormulaContext,
 ) -> anyhow::Result<String> {
+    // The class name is Ruby syntax, not a string literal. Reject names that
+    // can't be emitted as a constant (for example a binary named `2fast`).
+    if custom_template.is_none()
+        && !(context.package.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && context.package.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        anyhow::bail!("Invalid Ruby formula class name: {:?}", context.package);
+    }
     let inject_gh = use_gh && custom_template.is_none();
 
     let mut engine = upon::Engine::new();
+    engine.add_function("ruby_string", ruby_string);
     engine.add_template("formula", custom_template.unwrap_or(FORMULA_TMPL))?;
+
+    // Each target must have exactly one URL/checksum pair, independent of
+    // filesystem or API iteration order. Don't silently choose an archive.
+    let mut assets = BTreeMap::new();
+    for asset in &context.assets {
+        if let Some(previous) = assets.insert((&asset.os, &asset.cpu), asset) {
+            anyhow::bail!(
+                "Ambiguous assets for {}/{}: {} and {}",
+                asset.os,
+                asset.cpu,
+                previous.url,
+                asset.url
+            );
+        }
+    }
 
     // Convert FormulaContext to upon::Value
     let mut map: BTreeMap<&str, upon::Value> = BTreeMap::new();
@@ -387,9 +460,12 @@ pub fn render_to_string(
     map.insert("homepage", context.homepage.as_str().into());
     map.insert("version", context.version.as_str().into());
     map.insert("license", context.license.as_str().into());
-    map.insert("executables", context.executables.iter().map(|s| s.as_str()).collect());
+    map.insert(
+        "executables",
+        context.executables.iter().map(InstallEntry::ruby_argument).collect(),
+    );
     map.insert("caveats", context.caveats.as_deref().unwrap_or_default().into());
-    map.insert("assets", context.assets.iter().map(upon::Value::from).collect());
+    map.insert("assets", assets.into_values().map(upon::Value::from).collect());
     // Appended to each `url` line; empty unless the gh-cli strategy is active.
     map.insert(
         "using_strategy",

@@ -17,8 +17,8 @@ on:
         inputs:
             ref_name:
                 type: string
-                description: the refname to build a release from
-                default: latest
+                description: Existing release tag to build (not a branch)
+                required: true
 
 # Least privilege: only the jobs that touch the release ask for write.
 permissions:
@@ -26,7 +26,7 @@ permissions:
 
 concurrency:
     # Never cancel a release mid-upload.
-    group: ${{ github.workflow }}-${{ github.ref }}
+    group: ${{ github.workflow }}-${{ inputs.ref_name || github.ref_name }}
     cancel-in-progress: false
 
 env:
@@ -45,17 +45,26 @@ jobs:
             contents: write
         outputs:
             ref_name: ${{ steps.ref.outputs.ref_name }}
+            commit: ${{ steps.commit.outputs.sha }}
         steps:
             - name: resolve ref_name
               id: ref
               env:
                   INPUTS_REF_NAME: ${{ inputs.ref_name }}
               run: |
-                  if [ -n "$INPUTS_REF_NAME" ]; then
-                      echo "ref_name=$INPUTS_REF_NAME" >> "$GITHUB_OUTPUT"
-                  else
-                      echo "ref_name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-                  fi
+                  tag="${INPUTS_REF_NAME:-$GITHUB_REF_NAME}"
+                  git check-ref-format "refs/tags/$tag"
+                  echo "ref_name=$tag" >> "$GITHUB_OUTPUT"
+
+            - name: resolve existing tag to commit
+              uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+              with:
+                  ref: refs/tags/${{ steps.ref.outputs.ref_name }}
+                  persist-credentials: false
+
+            - name: record build commit
+              id: commit
+              run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
             - name: create draft release
               env:
@@ -67,7 +76,7 @@ jobs:
                   if gh release view "$REF_NAME" >/dev/null 2>&1; then
                       echo "release $REF_NAME already exists; reusing it"
                   else
-                      gh release create "$REF_NAME" --draft --generate-notes
+                      gh release create "$REF_NAME" --verify-tag --draft --generate-notes
                   fi
 
     build:
@@ -95,6 +104,7 @@ jobs:
             - name: checkout
               uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
               with:
+                  ref: ${{ needs.preflight.outputs.commit }}
                   persist-credentials: false
 
             - name: set up Rust
@@ -138,6 +148,17 @@ jobs:
             - name: checkout
               uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
               with:
+                  ref: ${{ needs.preflight.outputs.commit }}
+                  persist-credentials: false
+
+            # For self-publication use the generator that belongs to this
+            # workflow. An older tag being rebuilt may predate --tag entirely.
+            - name: checkout formula generator
+              if: github.repository == 'ceejbot/formulaic'
+              uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+              with:
+                  ref: ${{ github.sha }}
+                  path: .formula-generator
                   persist-credentials: false
 
             - name: publish the release
@@ -147,24 +168,33 @@ jobs:
                   REF_NAME: ${{ needs.preflight.outputs.ref_name }}
               run: gh release edit "$REF_NAME" --draft=false
 
-            - name: update the homebrew tap
+            - name: generate formula for the tagged release
+              id: formula
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  REF_NAME: ${{ needs.preflight.outputs.ref_name }}
+              run: |
+                  if [[ "$GITHUB_REPOSITORY" == "ceejbot/formulaic" ]]; then
+                      formula_file="$(cargo run --locked --manifest-path .formula-generator/Cargo.toml -- --tag "$REF_NAME" ./Cargo.toml)"
+                  else
+                      tool_dir="$(mktemp -d)"
+                      gh release download --repo ceejbot/formulaic \
+                          --pattern formulaic-x86_64-unknown-linux-gnu.tar.gz --output "$tool_dir/formulaic.tgz"
+                      tar xzf "$tool_dir/formulaic.tgz" -C "$tool_dir"
+                      formulaic="$(find "$tool_dir" -type f -name formulaic -print -quit)"
+                      test -x "$formulaic" || { echo "formulaic binary not found in tarball" >&2; exit 1; }
+                      formula_file="$("$formulaic" --tag "$REF_NAME" ./Cargo.toml)"
+                  fi
+                  echo "file=$formula_file" >> "$GITHUB_OUTPUT"
+
+            - name: update the homebrew tap
+              env:
                   GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
                   HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
                   REF_NAME: ${{ needs.preflight.outputs.ref_name }}
+                  formula_file: ${{ steps.formula.outputs.file }}
               run: |
-                  # Fetch formulaic and locate its binary regardless of the
-                  # tarball's internal layout (that layout has changed before and
-                  # silently broke this step).
-                  curl -sSfL -o formulaic.tgz \
-                      https://github.com/ceejbot/formulaic/releases/latest/download/formulaic-x86_64-unknown-linux-gnu.tar.gz
-                  tar xzf formulaic.tgz
-                  formulaic="$(find . -type f -name formulaic | head -1)"
-                  test -n "$formulaic" || { echo "formulaic binary not found in tarball" >&2; exit 1; }
-                  chmod +x "$formulaic"
-
-                  formula_file="$("$formulaic" ./Cargo.toml)"
                   gh repo clone ceejbot/homebrew-tap tap
                   cp "$formula_file" tap/Formula/
                   cd tap

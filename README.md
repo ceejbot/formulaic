@@ -39,7 +39,8 @@ The first one it finds wins.
 | Flag                 | Short | Description                                                            |
 | -------------------- | ----- | ---------------------------------------------------------------------- |
 | `--gh-cli-strategy`  | `-g`  | Use the `gh` CLI download strategy (for private repos)                 |
-| `--local`            | `-l`  | Use local data from a `dist/` directory instead of the GitHub API      |
+| `--local`            | `-l`  | Use only local data from `dist/`; no token or network needed           |
+| `--tag <TAG>`        |       | Exact release tag (default: `v` followed by the manifest version)      |
 | `--bin <NAME>`       |       | Generate a formula for a specific binary only                          |
 | `--all`              |       | Generate formulas for all binaries (default when more than one exists) |
 | `--output-dir <DIR>` | `-o`  | Write formula files to this directory                                  |
@@ -59,7 +60,7 @@ license = "MIT"
 repository = "https://github.com/owner/my-tool"
 ```
 
-Only `name` and `version` are required. Everything else is optional.
+`name`, `version`, and `repository` are required to generate a formula.
 
 ### Multiple binaries
 
@@ -109,7 +110,11 @@ Formulaic expects release tarballs named `{name}-{target}.tar.gz`, where `{targe
 - `x86_64-unknown-linux-gnu` (Linux Intel)
 - `aarch64-unknown-linux-gnu` (Linux ARM)
 
-SHA256 digests can come from a `.sha256` sidecar file, a local tarball, or — as a last resort — by downloading the asset and hashing it.
+Select a single archive per platform: either ship a universal macOS build or separate ARM and Intel builds. Formulaic rejects overlapping targets rather than choosing an archive based on directory or upload order.
+
+Formulaic fetches the exact release `v{version}`, not GitHub’s latest release. For other tag conventions, pass the tag that corresponds to the manifest, for example `--tag cli/1.2.3`. The same flag sets the download URLs in `--local` mode; the displayed formula version always comes from the manifest.
+
+Formulaic prefers GitHub’s SHA256 digest when present. Otherwise it checks a local `.sha256` sidecar, hashes the local tarball, or streams the release asset as a last resort. `--local` never downloads an asset.
 
 ## Cargo projects
 
@@ -118,6 +123,10 @@ For Rust projects, formulaic reads `Cargo.toml` directly to get package metadata
 ## Examples
 
 `formulaic` uses itself to publish to Homebrew! You can see it in action in the [release workflow](./.github/workflows/release.yml). There's also a [justfile](./.justfile) with a `just release` recipe for doing it by hand locally.
+
+## Running the tests
+
+Run `cargo nextest run --locked` (or `cargo test --locked`). The regression tests use `ruby` on `PATH` to load a generated formula, and a loopback HTTP server to check digest streaming; they do not need GitHub credentials.
 
 ## License
 

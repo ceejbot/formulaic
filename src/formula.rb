@@ -1,23 +1,19 @@
 class {{package}} < Formula
-    desc "{{description}}"
-    homepage "{{homepage}}"
-    version "{{version}}"
-    license "{{license}}"
+    desc {{ description | ruby_string }}
+    homepage {{ homepage | ruby_string }}
+    version {{ version | ruby_string }}
+    license {{ license | ruby_string }}
 
 {%- for asset in assets %}
     if OS.{{asset.os}}? && Hardware::CPU.{{asset.cpu}}?
-        url    "{{asset.url}}"{{using_strategy}}
-        sha256 "{{asset.sha256}}"
+        url    {{ asset.url | ruby_string }}{{using_strategy}}
+        sha256 {{ asset.sha256 | ruby_string }}
     end
 {%- endfor %}
 
     def install
-{%- for asset in assets %}
-        if OS.{{ asset.os }}? && Hardware::CPU.{{ asset.cpu }}?
 {%- for exe in executables %}
-            bin.install {{ exe }}
-{%- endfor %}
-        end
+        bin.install {{ exe }}
 {%- endfor %}
 
         doc_files = Dir["README.*", "readme.*", "LICENSE", "LICENSE.*", "CHANGELOG.*"]
@@ -27,9 +23,7 @@ class {{package}} < Formula
 {%- if caveats %}
 
     def caveats
-        <<~EOS
-            {{ caveats }}
-        EOS
+        {{ caveats | ruby_string }}
     end
 {%- endif %}
 end

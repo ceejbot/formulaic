@@ -17,7 +17,7 @@ class GitHubCliDownloadStrategy < CurlDownloadStrategy
     @owner = match_data[:owner]
     @repo = match_data[:repo]
     @tag = URI.decode_uri_component(match_data[:tag])
-    @filename = File.basename(@url)
+    @filename = URI.decode_uri_component(File.basename(@url))
   end
 
   def fetch(timeout: nil)

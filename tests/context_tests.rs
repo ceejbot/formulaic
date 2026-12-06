@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use cargo_toml::Manifest;
 use formulaic::{
-    Asset, BinaryInfo, FormulaContext, GenericManifest, create_base_context, create_base_context_from_generic,
-    extract_platform, extract_platforms, get_binaries_from_manifest, is_universal, matches_target, parse_owner_repo,
-    render_to_string,
+    Asset, BinaryInfo, FormulaContext, GenericManifest, InstallEntry, create_base_context,
+    create_base_context_from_generic, extract_platform, extract_platforms, get_binaries_from_manifest, is_universal,
+    matches_target, parse_owner_repo, render_to_string,
 };
 
 fn load_fixture(name: &str) -> Manifest {
@@ -30,7 +30,7 @@ fn can_render_template() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "frobber".to_string(),
-        executables: vec!["\"frobber\"".to_string()],
+        executables: vec![InstallEntry::new("frobber", "frobber")],
         caveats: None,
         assets: vec![
             Asset {
@@ -63,7 +63,7 @@ fn can_render_gh_strategy() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "frobber".to_string(),
-        executables: vec!["\"frobber\"".to_string()],
+        executables: vec![InstallEntry::new("frobber", "frobber")],
         caveats: None,
         assets: vec![Asset {
             os: "mac".to_string(),
@@ -100,7 +100,7 @@ fn gh_strategy_is_not_layered_onto_a_custom_template() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "my-tool".to_string(),
-        executables: vec!["\"my-tool\"".to_string()],
+        executables: vec![InstallEntry::new("my-tool", "my-tool")],
         caveats: None,
         assets: vec![Asset {
             os: "mac".to_string(),
@@ -126,7 +126,7 @@ fn can_render_custom_template() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "my-tool".to_string(),
-        executables: vec!["\"my-tool\"".to_string()],
+        executables: vec![InstallEntry::new("my-tool", "my-tool")],
         caveats: None,
         assets: vec![Asset {
             os: "mac".to_string(),
@@ -352,7 +352,7 @@ fn create_context_from_generic_manifest() {
 
     assert_eq!(context.package, "Paletter");
     assert_eq!(context.executable, "paletter");
-    assert_eq!(context.executables, vec!["\"paletter\""]);
+    assert_eq!(context.executables, vec![InstallEntry::new("paletter", "paletter")]);
     assert_eq!(
         context.description,
         "Convert tinty YAML color palettes to macOS .clr files"
@@ -370,7 +370,10 @@ fn create_context_from_generic_minimal() {
 
     assert_eq!(context.package, "MinimalTool");
     assert_eq!(context.executable, "minimal-tool");
-    assert_eq!(context.executables, vec!["\"minimal-tool\""]);
+    assert_eq!(
+        context.executables,
+        vec![InstallEntry::new("minimal-tool", "minimal-tool")]
+    );
     assert_eq!(context.description, "");
     assert_eq!(context.homepage, "");
     assert_eq!(context.version, "0.1.0");
@@ -449,12 +452,8 @@ fn create_context_from_generic_with_bins() {
 
     assert_eq!(context.executable, "my-project");
     assert_eq!(context.executables.len(), 2);
-    assert!(context.executables.contains(&"\"tool-a\"".to_string()));
-    assert!(
-        context
-            .executables
-            .contains(&"\"bin/tool-b\" => \"tool-b\"".to_string())
-    );
+    assert!(context.executables.contains(&InstallEntry::new("tool-a", "tool-a")));
+    assert!(context.executables.contains(&InstallEntry::new("bin/tool-b", "tool-b")));
 }
 
 #[test]
@@ -466,7 +465,10 @@ fn render_template_multiple_bins() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "my-project".to_string(),
-        executables: vec!["\"tool-a\"".to_string(), "\"bin/tool-b\" => \"tool-b\"".to_string()],
+        executables: vec![
+            InstallEntry::new("tool-a", "tool-a"),
+            InstallEntry::new("bin/tool-b", "tool-b"),
+        ],
         caveats: None,
         assets: vec![Asset {
             os: "mac".to_string(),
@@ -488,7 +490,7 @@ fn generic_bins_fallback() {
     assert!(manifest.bins.is_none());
 
     let context = create_base_context_from_generic(&manifest);
-    assert_eq!(context.executables, vec!["\"paletter\""]);
+    assert_eq!(context.executables, vec![InstallEntry::new("paletter", "paletter")]);
 }
 
 #[test]
@@ -520,7 +522,7 @@ fn render_template_with_caveats() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "caveated-tool".to_string(),
-        executables: vec!["\"caveated-tool\"".to_string()],
+        executables: vec![InstallEntry::new("caveated-tool", "caveated-tool")],
         caveats: Some("You must add ~/.caveated-tool/bin to your PATH.".to_string()),
         assets: vec![Asset {
             os: "mac".to_string(),
@@ -545,7 +547,7 @@ fn render_template_without_caveats() {
         license: "MIT".to_string(),
         homepage: "https://example.com".to_string(),
         executable: "no-caveats".to_string(),
-        executables: vec!["\"no-caveats\"".to_string()],
+        executables: vec![InstallEntry::new("no-caveats", "no-caveats")],
         caveats: None,
         assets: vec![Asset {
             os: "mac".to_string(),

@@ -4,7 +4,7 @@ on:
         branches: ["latest"]
         paths:
             - src/**
-            - fixtures/**
+            - tests/**
             - Cargo.toml
             - Cargo.lock
             - .github/workflows/test.yaml

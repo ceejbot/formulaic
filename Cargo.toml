@@ -3,12 +3,10 @@ name = "formulaic"
 description = "Update a Homebrew tap formula for a project from a manifest or Cargo.toml."
 version = "0.8.1"
 edition = "2024"
-rust-version = "1.88"
 authors = ["C J Silverio <ceejceej@gmail.com>"]
 license = "Parity-7.0.0"
 readme = "README.md"
 repository = "https://github.com/ceejbot/formulaic"
-homepage = "https://github.com/ceejbot/formulaic"
 # Distributed via a Homebrew tap, not crates.io.
 publish = false
 

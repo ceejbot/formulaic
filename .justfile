@@ -4,9 +4,10 @@ RELATIVE_TAP_PATH := "../../homebrew-tap/"
 _help:
     just -l
 
-# Run all tests using nextest.
+# Test Rust and the embedded Homebrew download strategy.
 test:
-    cargo nextest run
+    cargo nextest run --locked
+    "${RUBY:-ruby}" tests/gh_download_strategy_test.rb
 
 # Run the same checks we run in CI. Requires nightly.
 ci: test
@@ -29,11 +30,22 @@ setup:
 # Tag a new version for release.
 tag BUMP:
     #!/usr/bin/env bash
-    set -e
+    set -euo pipefail
+    if [[ -n "$(git status --porcelain)" ]]; then
+        echo "Start from a clean working tree so the tag matches the tested source." >&2
+        exit 1
+    fi
     current=$(tomato get package.version Cargo.toml)
     version=$(semver-bump {{ BUMP }} "$current")
     tomato set package.version "$version" Cargo.toml &> /dev/null
-    cargo generate-lockfile
+    # Refresh the package's own lock entry without re-resolving dependencies.
+    cargo check
+    # Fail before tagging if Cargo changed anything else (including checksums).
+    diff -u <(git show HEAD:Cargo.lock | awk -v version="$version" '
+        prev == "name = \"{{ BINNAME }}\"" && /^version = / { $0 = "version = \"" version "\"" }
+        { print; prev = $0 }
+    ') Cargo.lock
+    just test
     git commit Cargo.toml Cargo.lock -m "v${version}"
     git tag "v${version}"
     echo "Release tagged for version v${version}"

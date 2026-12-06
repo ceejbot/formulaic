@@ -55,7 +55,10 @@ jobs:
                   fi
 
             - name: run the tests
-              run: cargo nextest run --workspace --all-targets --future-incompat-report
+              run: cargo nextest run --locked --workspace --all-targets --future-incompat-report
+
+            - name: check private download failures and retries
+              run: ruby tests/gh_download_strategy_test.rb
 
     fmt:
         name: formatting check

@@ -46,6 +46,7 @@ jobs:
         outputs:
             ref_name: ${{ steps.ref.outputs.ref_name }}
             commit: ${{ steps.commit.outputs.sha }}
+            is_draft: ${{ steps.release.outputs.is_draft }}
         steps:
             - name: resolve ref_name
               id: ref
@@ -66,22 +67,24 @@ jobs:
               id: commit
               run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-            - name: create draft release
+            - name: find release or create draft
+              id: release
               env:
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   GH_REPO: ${{ github.repository }}
                   REF_NAME: ${{ steps.ref.outputs.ref_name }}
               run: |
-                  # Idempotent: reuse an existing release so re-runs don't error.
-                  if gh release view "$REF_NAME" >/dev/null 2>&1; then
-                      echo "release $REF_NAME already exists; reusing it"
-                  else
+                  if ! draft=$(gh release view "$REF_NAME" --json isDraft --jq '.isDraft'); then
                       gh release create "$REF_NAME" --verify-tag --draft --generate-notes
+                      draft=true
                   fi
+                  [[ "$draft" == true || "$draft" == false ]]
+                  echo "is_draft=$draft" >> "$GITHUB_OUTPUT"
 
     build:
         name: build ${{ matrix.target }}
         needs: preflight
+        if: needs.preflight.outputs.is_draft == 'true'
         permissions:
             contents: write
         strategy:
@@ -114,7 +117,7 @@ jobs:
                   target: ${{ matrix.target }}
 
             - name: build
-              run: cargo build --release --target ${{ matrix.target }}
+              run: cargo build --locked --release --target ${{ matrix.target }}
 
             - name: package and upload
               env:
@@ -134,6 +137,12 @@ jobs:
                   tar czf "$tarball" -C "target/$TARGET/release" "$BINARY_NAME"
 
                   shasum -a 256 "$tarball" | awk '{ print $1 }' > "$tarball.sha256"
+                  # Recheck after the build: preflight can be stale on a job retry.
+                  draft=$(gh release view "$REF_NAME" --json isDraft --jq '.isDraft')
+                  if [[ "$draft" != true ]]; then
+                      echo "Refusing to replace assets on non-draft release $REF_NAME" >&2
+                      exit 1
+                  fi
                   gh release upload "$REF_NAME" "$tarball" "$tarball.sha256" --clobber
 
     publish:
@@ -141,6 +150,12 @@ jobs:
         needs:
             - preflight
             - build
+        # Published releases skip the entire matrix. A failed or cancelled
+        # draft build must never fall through to publication.
+        if: >-
+            !cancelled() && needs.preflight.result == 'success' &&
+            (needs.build.result == 'success' ||
+            (needs.build.result == 'skipped' && needs.preflight.outputs.is_draft == 'false'))
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -166,7 +181,11 @@ jobs:
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   GH_REPO: ${{ github.repository }}
                   REF_NAME: ${{ needs.preflight.outputs.ref_name }}
-              run: gh release edit "$REF_NAME" --draft=false
+              if: needs.preflight.outputs.is_draft == 'true'
+              run: |
+                  # A retry of just this job may follow a successful publish.
+                  draft=$(gh release view "$REF_NAME" --json isDraft --jq '.isDraft')
+                  if [[ "$draft" == true ]]; then gh release edit "$REF_NAME" --draft=false; fi
 
             - name: generate formula for the tagged release
               id: formula
@@ -199,6 +218,10 @@ jobs:
                   cp "$formula_file" tap/Formula/
                   cd tap
                   git add "Formula/$(basename "$formula_file")"
+                  if git diff --cached --quiet; then
+                      echo "Tap formula for $REF_NAME is already up to date"
+                      exit 0
+                  fi
                   git config user.name "formula robot"
                   git config user.email "ceejceej@gmail.com"
                   git commit -m "$BINARY_NAME $REF_NAME"

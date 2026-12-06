@@ -124,9 +124,11 @@ For Rust projects, formulaic reads `Cargo.toml` directly to get package metadata
 
 `formulaic` uses itself to publish to Homebrew! You can see it in action in the [release workflow](./.github/workflows/release.yml). There's also a [justfile](./.justfile) with a `just release` recipe for doing it by hand locally.
 
+`just tag minor` (or `patch` / `major`) requires a clean tree, checks that only the package version changed in `Cargo.lock`, and runs the tests before creating a local tag. On a workflow retry, draft assets may be rebuilt; a published release reuses its existing archives and checksums and only retries the tap update.
+
 ## Running the tests
 
-Run `cargo nextest run --locked` (or `cargo test --locked`). The regression tests use `ruby` on `PATH` to load a generated formula, and a loopback HTTP server to check digest streaming; they do not need GitHub credentials.
+Run `just test`, or run `cargo nextest run --locked` (or `cargo test --locked`) and `ruby tests/gh_download_strategy_test.rb` separately. The regression tests use `ruby` on `PATH` to load a generated formula, and a loopback HTTP server to check digest streaming; they do not need GitHub credentials.
 
 ## License
 

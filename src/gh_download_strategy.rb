@@ -3,6 +3,7 @@ require "utils/formatter"
 require "utils/github"
 require "system_command"
 require "uri"
+require "tmpdir"
 
 class GitHubCliDownloadStrategy < CurlDownloadStrategy
   def initialize(url, name, version, **meta)
@@ -12,12 +13,12 @@ class GitHubCliDownloadStrategy < CurlDownloadStrategy
     # GitHub percent-encodes the tag in asset URLs (a slash becomes %2F), so
     # decode it before handing it to gh, which wants the literal tag name.
     match_data = %r{^https?://github\.com/(?<owner>[^/]+)/(?<repo>[^/]+)/releases/download/(?<tag>[^/]+)/}.match(@url)
-    return unless match_data
+    raise ArgumentError, "Expected a GitHub release asset URL: #{@url}" unless match_data
 
     @owner = match_data[:owner]
     @repo = match_data[:repo]
-    @tag = URI.decode_uri_component(match_data[:tag])
-    @filename = URI.decode_uri_component(File.basename(@url))
+    @tag = URI::DEFAULT_PARSER.unescape(match_data[:tag])
+    @filename = URI::DEFAULT_PARSER.unescape(File.basename(@url))
   end
 
   def fetch(timeout: nil)
@@ -25,32 +26,19 @@ class GitHubCliDownloadStrategy < CurlDownloadStrategy
     if cached_location.exist?
       puts "Already downloaded: #{cached_location}"
     else
-      begin
-        # Create the temporary directory
-        temporary_path.dirname.mkpath
-
-        # Use the gh CLI to download the release asset. Resolve gh from PATH,
-        # falling back to the Homebrew prefix, so this works on Apple Silicon,
-        # Intel macs, and Linuxbrew alike.
-        gh = which("gh") || "#{HOMEBREW_PREFIX}/bin/gh"
-        system_command(gh, args: [
+      gh = which("gh") || "#{HOMEBREW_PREFIX}/bin/gh"
+      cached_location.dirname.mkpath
+      # Stage on the cache filesystem so rename is atomic. Each attempt has
+      # its own output file, and a failed gh leaves no partial download.
+      Dir.mktmpdir("formulaic-", cached_location.dirname.to_s) do |dir|
+        output = File.join(dir, "asset")
+        system_command!(gh, args: [
           "release", "download", @tag,
           "-R", "#{@owner}/#{@repo}",
           "--pattern", @filename,
-          "-D", temporary_path.to_s
-        ], print_stderr: true)
-      rescue ErrorDuringExecution
-        raise GitHubCliDownloadStrategyError, "GitHub CLI download failed for: #{url}"
-      end
-      cached_location.dirname.mkpath
-
-      # Find the downloaded file in the temporary path
-      downloaded_file = Dir["#{temporary_path}/*"].first
-
-      if downloaded_file
-        FileUtils.mv(downloaded_file, cached_location)
-      else
-        raise GitHubCliDownloadStrategyError, "Downloaded file not found in #{temporary_path}"
+          "--output", output
+        ], print_stderr: true, timeout: timeout)
+        File.rename(output, cached_location)
       end
     end
 

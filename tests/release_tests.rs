@@ -87,7 +87,7 @@ EOS
     assert!(formula.contains(r#"bin.install "bin/\#{3+3}" => "demo\"cli""#));
     // Loading the generated file checks Ruby syntax as well as the actual
     // strings Homebrew receives (a syntax check alone misses interpolation).
-    let ruby = Command::new("ruby")
+    let ruby = Command::new(std::env::var_os("RUBY").unwrap_or_else(|| "ruby".into()))
         .current_dir(dir.path())
         .args([
             "-e",
@@ -101,7 +101,7 @@ end
 module OS
   def self.mac?; false; end
 end
-require_relative 'demo'
+load File.expand_path('demo.rb')
 print Demo.new.caveats
 "#,
         ])
